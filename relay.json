@@ -1,5 +1,5 @@
 [
  { "urls": ["turn:free.expressturn.com:3478", "turn:free.expressturn.com:3478?transport=tcp"], "username": "YOUR_USER", "credential": "YOUR_PASSWORD" },
  { "cloudflare": { "keyId": "YOUR_TURN_KEY_ID", "token": "YOUR_TURN_KEY_API_TOKEN", "ttl": 86400 } },
- { "metered": "https://YOURAPP.metered.live/api/v1/turn/credentials?apiKey=YOUR_API_KEY" }
+ { "metered": "https://tsservfer.metered.live/api/v1/turn/credentials?apiKey=424b6f717b0d732c95670c060be8d980552a" }
 ]
