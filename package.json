@@ -1,0 +1,6 @@
+{
+  "name": "Together2",
+  "private": true,
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=20" }
+}
