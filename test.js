@@ -4,9 +4,9 @@ const { spawn } = require('child_process'), http = require('http'), fs = require
 const wait = ms => new Promise(r => setTimeout(r, ms));
 const srv = (port, env = {}) => spawn('node', ['server.js'], { env: { ...process.env, PORT: port, ...env }, cwd: __dirname });
 // open an event stream; resolves once the server has answered
-const open = (port, id, qs = '') => new Promise(ok => {
+const open = (port, id) => new Promise(ok => {
   const got = [];
-  const req = http.get(`http://localhost:${port}/events?r=t&id=${id}${qs}`, res => {
+  const req = http.get(`http://localhost:${port}/events?r=t&id=${id}`, res => {
     res.on('data', d => d.toString().split('\n').filter(l => l.startsWith('data:')).forEach(l => got.push(JSON.parse(l.slice(5)))));
     ok({ got, req, status: res.statusCode });
   });
@@ -21,7 +21,21 @@ const up = http.createServer((q, s) => {
   else if (q.url === '/list.m3u') s.writeHead(200).end('#EXTM3U\n#EXTINF:-1 group-title="News",CNN\nhttp://example.com/cnn.m3u8\n');
   else s.writeHead(404).end();
 }).listen(3997);
-const p4 = srv(3994), p3 = srv(3995, { RELAY_FILE: '/tmp/relay-test.json' }), p1 = srv(3999, { RELAY_FILE: '/nonexistent' }), p2 = srv(3996, { ALLOW_LOCAL: 1, PROXY_MB: 0.004 }); // p2 may reach localhost; its room cap is ~4 KB
+// mock Cloudflare + Metered: counts calls so the cache can be checked
+const calls = { cf: 0, mt: 0 };
+const mock = http.createServer((q, s) => {
+  if (q.method === 'POST' && q.url === '/v1/turn/keys/kid/credentials/generate-ice-servers') {
+    if (q.headers.authorization !== 'Bearer tok') return s.writeHead(401).end();
+    calls.cf++;
+    return s.writeHead(201, { 'content-type': 'application/json' }).end(JSON.stringify({ iceServers: [{ urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.cloudflare.com:53'] },
+      { urls: ['turn:turn.cloudflare.com:3478?transport=udp', 'turn:turn.cloudflare.com:53?transport=udp', 'turns:turn.cloudflare.com:5349?transport=tcp', 'turns:turn.cloudflare.com:443?transport=tcp'], username: 'u', credential: 'c' }] }));
+  }
+  if (q.url === '/m?apiKey=K') { calls.mt++; return s.writeHead(200).end(JSON.stringify([{ urls: 'stun:stun.relay.metered.ca:80' }, { urls: 'turn:global.relay.metered.ca:80', username: 'mu', credential: 'mc' }])); }
+  s.writeHead(404).end();
+}).listen(3983);
+const p4 = srv(3984, {}), p5 = srv(3982, { CF_TURN_API: 'http://localhost:3983', CF_TURN_KEY_ID: 'kid', CF_TURN_API_TOKEN: 'tok' }),
+  p6 = srv(3981, { METERED_URL: 'http://localhost:3983/m?apiKey=K' }), p7 = srv(3980, { CF_TURN_API: 'http://localhost:3983', CF_TURN_KEY_ID: 'kid', CF_TURN_API_TOKEN: 'wrong', RELAY_FILE: '/tmp/relay-test.json' });
+const p3 = srv(3995, { RELAY_FILE: '/tmp/relay-test.json' }), p1 = srv(3999, { RELAY_FILE: '/nonexistent' }), p2 = srv(3996, { ALLOW_LOCAL: 1, PROXY_MB: 0.004 }); // p2 may reach localhost; its room cap is ~4 KB
  
 (async () => {
   await wait(600);
@@ -30,8 +44,8 @@ const p4 = srv(3994), p3 = srv(3995, { RELAY_FILE: '/tmp/relay-test.json' }), p1
   await post('a', { t: 'load', c: 'L1' }); await post('a', { t: 'play', c: 'P1' }); await wait(100);
   assert(b.got.some(m => m.t === 'load' && m.c === 'L1') && b.got.some(m => m.t === 'play' && m.c === 'P1'), 'relay');
   assert(!a.got.some(m => m.t === 'play'), 'no echo to sender');
-  await post('a', { t: 'subs', c: 'S1' }); await post('a', { t: 'queue', c: 'Q1' }); await post('a', { t: 'pl', c: 'PL1' }); await post('a', { t: 'wait', c: 'W1' }); await post('a', { t: 'turn', c: 'T1' }); await post('a', { t: 'typing', c: 'Y1' }); await wait(100);
-  assert(['subs', 'queue', 'pl', 'wait', 'turn', 'typing'].every(t => b.got.some(m => m.t === t)), 'all types relayed');
+  await post('a', { t: 'subs', c: 'S1' }); await post('a', { t: 'queue', c: 'Q1' }); await post('a', { t: 'pl', c: 'PL1' }); await post('a', { t: 'wait', c: 'W1' }); await post('a', { t: 'turn', c: 'T1' }); await wait(100);
+  assert(['subs', 'queue', 'pl', 'wait', 'turn'].every(t => b.got.some(m => m.t === t)), 'all types relayed');
   assert.equal(await post('a', { t: 'evil', c: 'x' }), 400, 'unknown type refused');
   assert.equal(await post('a', { t: 'chat', c: 5 }), 400, 'non-string payload refused');
  
@@ -60,53 +74,73 @@ const p4 = srv(3994), p3 = srv(3995, { RELAY_FILE: '/tmp/relay-test.json' }), p1
   assert.equal((await (await px(3996, 'http://localhost:3997/big')).arrayBuffer()).byteLength, 5000, 'big file served');
   assert.equal((await px(3996, 'http://localhost:3997/seg.ts')).status, 429, 'room data cap enforced');
  
-  // host, roster, kick, password. The host is proven by a secret token (ht), never by the public id that every message carries.
-  const rq = (path, body) => fetch(`http://localhost:3994${path}`, { method: 'POST', body }).then(r => r.status);
-  const last = c => [...c.got].reverse().find(m => m.t === 'n');
-  const h = await open(3994, 'h', '&ht=HT1'), g = await open(3994, 'g', '&ht=HT2'); await wait(150);
-  assert(last(h).host === 'h' && last(g).host === 'h', 'first one in is the host');
-  assert(last(h).peers.find(p => p.id === 'g').ip, 'host sees addresses');
-  assert(last(g).peers.every(p => !('ip' in p)), 'guest sees no addresses');
-  assert.equal(await rq('/kick?r=t&id=g&ht=HT2&to=h'), 403, 'guest cannot kick');
-  assert.equal(await rq('/kick?r=t&id=h&ht=NOPE&to=g'), 403, 'knowing the host id is not enough');
-  assert.equal(await rq('/lock?r=t&id=g&ht=HT2', '{"pw":"x"}'), 403, 'guest cannot set a password');
-  assert.equal(await rq('/kick?r=t&id=h&ht=HT1&to=g'), 204, 'host kicks');
-  await wait(150); assert(g.got.some(m => m.t === 'kicked'), 'kicked person is told');
-  assert.equal(last(h).n, 1, 'seat freed');
-  assert.equal((await open(3994, 'g2', '&ht=HT2')).status, 403, 'kicked browser cannot come back');
-  assert.equal(await rq('/lock?r=t&id=h&ht=HT1', '{"pw":"PROOF"}'), 204, 'host sets a password');
-  const info = (q) => fetch(`http://localhost:3994/info?r=t${q}`).then(r => r.json());
-  assert.deepEqual(await info('&ht=HT3'), { n: 1, locked: true, ok: false, banned: false }, 'info: password needed');
-  assert.equal((await open(3994, 's1', '&ht=HT3')).status, 403, 'no password, no entry');
-  assert.equal((await open(3994, 's2', '&ht=HT3&pw=WRONG')).status, 403, 'wrong password');
-  const s3 = await open(3994, 's3', '&ht=HT3&pw=PROOF'); assert.equal(s3.status, 200, 'right password gets in');
-  s3.req.destroy(); await wait(150);
-  assert.equal((await open(3994, 's4', '&ht=HT3')).status, 200, 'someone who got in once can reconnect without it');
-  assert.equal(await rq('/lock?r=t&id=h&ht=HT1', '{"pw":""}'), 204, 'host removes the password');
-  assert.equal((await open(3994, 'x', '&ht=HT9')).status, 403, 'room is full again');   // h + s4
-
-  // relay providers: Cloudflare (POST with a bearer token, fresh login) and Metered (a link), asked once and cached; a dead provider must not break the rest
-  let seen = { cf: 0, mt: 0, auth: '', body: '' };
-  const fake = http.createServer((q, s) => {
-    if (q.method === 'POST' && q.url === '/v1/turn/keys/KID/credentials/generate-ice-servers') { seen.cf++; seen.auth = q.headers.authorization; let b = ''; q.on('data', c => b += c).on('end', () => { seen.body = b;
-      s.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ iceServers: [{ urls: ['stun:cf:3478', 'stun:cf:53'] }, { urls: ['turn:cf:3478?transport=udp', 'turn:cf:53?transport=udp', 'turns:cf:443?transport=tcp'], username: 'cfuser', credential: 'cfpass' }] })); }); }
-    else if (q.url === '/api/v1/turn/credentials?apiKey=K') { seen.mt++; s.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify([{ urls: 'stun:mt:80' }, { urls: 'turn:mt:80', username: 'mu', credential: 'mp' }])); }
-    else s.writeHead(404).end();
-  }).listen(3990);
-  fs.writeFileSync('/tmp/relay-prov.json', JSON.stringify([{ cloudflare: { keyId: 'KID', token: 'TOK' } }, { metered: 'http://localhost:3990/api/v1/turn/credentials?apiKey=K' }, { metered: 'http://localhost:1/dead' }, { urls: 'turn:static:1' }]));
-  const p5 = srv(3989, { RELAY_FILE: '/tmp/relay-prov.json', CF_API: 'http://localhost:3990' }); await wait(500);
-  await open(3989, 'q');
-  const got = await (await fetch('http://localhost:3989/relay?r=t')).json(), urls = got.flatMap(x => x.urls);
-  assert(urls.includes('turn:static:1') && urls.includes('turn:mt:80') && urls.includes('turn:cf:3478?transport=udp') && urls.includes('turns:cf:443?transport=tcp'), 'all providers merged: ' + urls);
-  assert(!urls.some(w => /:53(\?|$)/.test(w)), 'port 53 removed');
-  assert(got.some(x => x.username === 'cfuser' && x.credential === 'cfpass'), 'cloudflare login passed through');
-  assert.equal(seen.auth, 'Bearer TOK', 'cloudflare asked with the token'); assert.equal(JSON.parse(seen.body).ttl, 86400, 'ttl sent');
-  await fetch('http://localhost:3989/relay?r=t'); assert.deepEqual([seen.cf, seen.mt], [1, 1], 'providers asked once, then cached');
-  p5.kill(); fake.close();
-
   // M3U parser, pulled straight out of index.html
   const parseM3u = new Function(fs.readFileSync(__dirname + '/index.html', 'utf8').match(/\/\/ M3U-START([\s\S]*?)\/\/ M3U-END/)[1] + ';return parseM3u')();
   const L = parseM3u('#EXTM3U\n#EXTINF:-1 tvg-name="A, B" group-title="News, UK",BBC, One\nhttp://x/1.m3u8\n#EXTVLCOPT:foo\n#EXTINF:-1,Plain\nhttps://x/2\njunk\n#EXTINF:-1,Bad\nrtmp://x/3\n');
   assert.deepEqual(L.map(c => [c.name, c.group, c.url]), [['BBC, One', 'News, UK', 'http://x/1.m3u8'], ['Plain', '', 'https://x/2']], 'm3u parser');
+  // ---- people: roster, typing, host powers, password ----
+  const H = '1'.repeat(43), W = '2'.repeat(43);
+  const join = (room, id, k, p = '', ip = '') => new Promise(ok => {
+    const got = [], req = http.get(`http://localhost:3984/events?r=${room}&id=${id}&k=${k}&p=${p}`, { headers: ip ? { 'x-forwarded-for': ip } : {} }, res => {
+      res.on('data', d => d.toString().split('\n').filter(l => l.startsWith('data:')).forEach(l => got.push(JSON.parse(l.slice(5)))));
+      ok({ got, req, status: res.statusCode, closed: new Promise(c => res.on('close', c)) });
+    });
+  });
+  const hit = (path, method = 'GET') => fetch('http://localhost:3984' + path, { method }).then(r => r.status);
+  const peek = path => fetch('http://localhost:3984' + path).then(r => r.json());
+  const last = (c, t) => c.got.filter(m => m.t === t).pop();
+  const host = await join('h', 'H', 'hostk', '', '1.1.1.1'), guest = await join('h', 'G', 'gk', '', '2.2.2.2'); await wait(150);
+  const hr = last(host, 'room'), gr = last(guest, 'room');
+  assert.deepEqual(hr.peers.map(p => [p.id, p.host, p.ip]), [['H', true, '1.1.1.1'], ['G', false, '2.2.2.2']], 'host sees everyone, with addresses');
+  assert(gr.peers.every(p => !('ip' in p)) && gr.peers.find(p => p.id === 'G').host === false, 'guest sees no addresses and is not host');
+  const sendAs = (id, k, m) => fetch(`http://localhost:3984/send?r=h&id=${id}&k=${k}`, { method: 'POST', body: JSON.stringify(m) }).then(r => r.status);
+  assert.equal(await sendAs('G', 'gk', { t: 'typing', c: 'x' }), 204); await wait(100);
+  assert(host.got.some(m => m.t === 'typing' && m.from === 'G') && !guest.got.some(m => m.t === 'typing'), 'typing reaches only the partner');
+  assert.equal(await sendAs('G', 'stolen', { t: 'chat', c: 'x' }), 403, 'someone else cannot speak with a seat that is not theirs');
+  assert.equal(await join('h', 'G', 'other', '', '3.3.3.3').then(c => c.status), 403, 'cannot take over a connected seat with another tab');
+
+  // only the host can remove people, and removal sticks
+  assert.equal(await hit('/kick?r=h&k=gk&who=H', 'POST'), 403, 'guest cannot remove');
+  assert.equal(await hit('/kick?r=h&k=&who=G', 'POST'), 403, 'no token, no power');
+  assert.equal(await hit('/kick?r=h&k=hostk&who=H', 'POST'), 404, 'host cannot remove themselves');
+  assert.equal(await hit('/kick?r=h&k=hostk&who=G', 'POST'), 204); await wait(100);
+  assert(guest.got.some(m => m.t === 'kicked'), 'removed person is told'); await guest.closed;
+  assert.equal(last(host, 'room').peers.length, 1, 'roster updated');
+  assert.equal((await join('h', 'G2', 'gk', '', '9.9.9.9')).status, 403, 'same browser tab stays out');
+  assert.equal((await join('h', 'G3', 'fresh', '', '2.2.2.2')).status, 403, 'same address stays out');
+  assert.equal(await sendAs('G', 'gk', { t: 'chat', c: 'x' }), 403, 'removed person cannot send');
+  const g4 = await join('h', 'G4', 'newtab', '', '4.4.4.4'); assert.equal(g4.status, 200, 'a different person is fine'); g4.req.destroy(); await wait(150);
+
+  // password: only host sets it, the check value is format-checked, wrong guesses are limited
+  assert.equal(await hit(`/lock?r=h&k=gk&p=${W}`, 'POST'), 403, 'guest cannot lock');
+  assert.equal(await hit('/lock?r=h&k=hostk&p=short', 'POST'), 400, 'bad check value refused');
+  assert.equal(await hit(`/lock?r=h&k=hostk&p=${W}`, 'POST'), 204);
+  const code = (id, k, p, ip) => peek(`/lock?r=h&id=${id}&k=${k}&p=${p}`).then(j => j.code);
+  assert.equal((await peek('/lock?r=h')).locked, true);
+  assert.equal(await code('Y', 'yk', ''), 401, 'password needed');
+  assert.equal(await code('Y', 'yk', H), 401, 'wrong password');
+  assert.equal(await code('X', 'hostk', ''), 200, 'host bypasses their own lock');
+  assert.equal((await join('h', 'Y', 'yk', H)).status, 401, 'events refuses a wrong password too');
+  const y = await join('h', 'Y', 'yk', W); assert.equal(y.status, 200, 'right password gets in');
+  assert.equal(await code('Y', 'yk', ''), 200, 'a seated person can reconnect without it');
+  assert.equal(last(host, 'room').locked, true, 'roster says locked');
+  assert.equal(await hit('/lock?r=h&k=hostk&p=', 'POST'), 204); assert.equal(await code('Z', 'zk', ''), 200, 'unlocking opens the room'); y.req.destroy(); await wait(100);
+  await hit(`/lock?r=h&k=hostk&p=${W}`, 'POST');
+  for (let i = 0; i < 8; i++) await fetch(`http://localhost:3984/lock?r=h&id=B&k=bk&p=${'3'.repeat(42)}${i}`, { headers: { 'x-forwarded-for': '8.8.8.8' } });
+  assert.equal((await fetch(`http://localhost:3984/lock?r=h&id=B&k=bk&p=${W}`, { headers: { 'x-forwarded-for': '8.8.8.8' } }).then(r => r.json())).code, 429, 'guessing is rate limited, even with the right password');
+  // a locked room survives everyone leaving for a moment (host reload); an open room does not
+  host.req.destroy(); await wait(200);
+  assert.equal((await peek('/lock?r=h')).locked, true, 'lock survives the host reloading');
+  const o = await join('open', 'o', 'ok'); o.req.destroy(); await wait(150);
+  assert.equal((await peek('/lock?r=open')).locked, false);
+  assert.equal((await join('open', 'o2', 'ok2')).status, 200, 'open room is simply recreated');
+
+  // voice relay providers
+  const relay = async port => { await open(port, 'z'); return (await fetch(`http://localhost:${port}/relay?r=t`)).json(); };
+  const cf = await relay(3982); await relay(3982);
+  assert.deepEqual(cf.map(x => x.urls), [['stun:stun.cloudflare.com:3478'], ['turn:turn.cloudflare.com:3478?transport=udp', 'turns:turn.cloudflare.com:5349?transport=tcp', 'turns:turn.cloudflare.com:443?transport=tcp']], 'cloudflare: port 53 dropped, 5349 kept');
+  assert.equal(cf[1].username + cf[1].credential, 'uc'); assert.equal(calls.cf, 1, 'cloudflare credentials are cached');
+  const mt = await relay(3981); assert.deepEqual(mt.map(x => x.urls), [['stun:stun.relay.metered.ca:80'], ['turn:global.relay.metered.ca:80']]); assert.equal(mt[1].username, 'mu');
+  assert.deepEqual(await relay(3980), [{ urls: 'turn:x:1' }], 'a failing provider falls back to relay.json');
   console.log('ok');
-})().catch(e => { console.error(e); process.exitCode = 1; }).finally(() => { p1.kill(); p2.kill(); p3.kill(); p4.kill(); up.close(); process.exit(process.exitCode); });
+})().catch(e => { console.error(e); process.exitCode = 1; }).finally(() => { p1.kill(); p2.kill(); p3.kill(); p4.kill(); p5.kill(); p6.kill(); p7.kill(); up.close(); mock.close(); process.exit(process.exitCode); });
