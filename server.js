@@ -1,56 +1,67 @@
 // Watch-party relay: SSE down, POST up, plus a small guarded proxy. Zero dependencies. Run: node server.js
-const http = require('http'), fs = require('fs'), dns = require('dns/promises'), { Readable } = require('stream');
+const http = require('http'), fs = require('fs'), dns = require('dns/promises'), crypto = require('crypto'), { Readable } = require('stream');
 const page = fs.readFileSync(__dirname + '/index.html');
 const rooms = new Map(); // room -> { peers: Map(id -> res), px, load, subs, queue, pl, state }. Payloads are end-to-end encrypted: we only ever hold ciphertext.
-const { timingSafeEqual } = require('crypto');
-// hts: id -> secret browser token (never sent to anyone). The host is whoever holds hostToken: the first one in. allowed: tokens that got in, so a reconnect needs no password. banned: kicked tokens.
-const newRoom = () => ({ peers: new Map(), px: { n: 0, bytes: 0 }, ips: new Map(), hts: new Map(), allowed: new Set(), banned: new Set(), hostToken: null, lock: null });
-const same = (a, b) => typeof a === 'string' && typeof b === 'string' && a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
-const isHost = (room, ht) => !!room && !!room.hostToken && same(ht, room.hostToken);
-// ponytail: behind a tunnel the real address is in x-forwarded-for; anyone reaching the server directly can fake it, and only the host ever sees it
-const ipOf = req => ((req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+// who: id -> { k, ip }. k is a secret each browser tab keeps; the first k to open a room is its host (hostK). ban holds removed addresses and tabs.
+const newRoom = hostK => ({ peers: new Map(), who: new Map(), hostK, ban: new Set(), fails: new Map(), px: { n: 0, bytes: 0 } });
 const TYPES = new Set(['hello', 'load', 'play', 'pause', 'wait', 'pos', 'subs', 'queue', 'pl', 'chat', 'react', 'voice', 'offer', 'answer', 'ice', 'turn', 'typing']);
 const PROXY_CAP = (+process.env.PROXY_MB || 20480) * 1048576; // per room, per session
 
-// who is in the room; only the host's copy carries addresses
-const roster = room => {
-  const hostId = [...room.hts].find(([, h]) => h === room.hostToken);
-  for (const [id, res] of room.peers) {
-    const me = isHost(room, room.hts.get(id));
-    res.write('data: ' + JSON.stringify({ t: 'n', n: room.peers.size, host: hostId ? hostId[0] : null, locked: !!room.lock, peers: [...room.peers.keys()].map(p => me ? { id: p, ip: room.ips.get(p) } : { id: p }) }) + '\n\n');
-  }
-};
-// --- voice relay: plain ICE servers from relay.json, plus providers that hand out fresh logins (asked from here, so their secret never reaches a browser) ---
-const CF = process.env.CF_API || 'https://rtc.live.cloudflare.com';
-async function fromProvider(p) {
-  if (p.cloudflare) { // https://developers.cloudflare.com/realtime/turn/generate-credentials/
-    const c = p.cloudflare, r = await fetch(`${CF}/v1/turn/keys/${encodeURIComponent(c.keyId)}/credentials/generate-ice-servers`, { method: 'POST', signal: AbortSignal.timeout(8000),
-      headers: { authorization: 'Bearer ' + c.token, 'content-type': 'application/json' }, body: JSON.stringify({ ttl: c.ttl || 86400 }) });
-    if (!r.ok) throw new Error('cloudflare answered ' + r.status);
-    return [].concat((await r.json()).iceServers).map(x => ({ ...x, urls: [].concat(x.urls).filter(w => !/:53(\?|$)/.test(w)) })); // browsers block port 53
-  }
-  const m = p.metered, r = await fetch(typeof m === 'string' ? m : `https://${m.app}.metered.live/api/v1/turn/credentials?apiKey=${encodeURIComponent(m.apiKey)}`, { signal: AbortSignal.timeout(8000) });
-  if (!r.ok) throw new Error('metered answered ' + r.status);
-  return r.json();
-}
-const cache = new Map(); // provider logins live for hours: ask again every 10 min (30 s after a failure)
-async function viaProvider(p) {
-  const key = JSON.stringify(p), hit = cache.get(key);
-  if (hit && Date.now() < hit.until) return hit.v;
-  let v = [], ttl = 30e3;
-  try { v = await fromProvider(p); ttl = 600e3; } catch (e) { console.error('relay provider:', e.message); }   // message has no secrets
-  cache.set(key, { v, until: Date.now() + ttl }); return v;
-}
-async function relayServers() {
-  let raw = null; try { raw = JSON.parse(await fs.promises.readFile(process.env.RELAY_FILE || __dirname + '/relay.json')); } catch {}
-  const list = [].concat(raw || []);
-  if (process.env.CF_TURN_KEY_ID && process.env.CF_TURN_TOKEN) list.push({ cloudflare: { keyId: process.env.CF_TURN_KEY_ID, token: process.env.CF_TURN_TOKEN } });
-  if (process.env.METERED_URL) list.push({ metered: process.env.METERED_URL });
-  return (await Promise.all(list.map(p => p.cloudflare || p.metered ? viaProvider(p) : [p]))).flat();
-}
-
 const bcast = (room, m, except) => {
   for (const [id, res] of room.peers) if (id !== except) res.write('data: ' + JSON.stringify(m) + '\n\n');
+};
+
+// --- people: addresses, host powers, room password ---
+// ponytail: the address is the last X-Forwarded-For entry our proxy added (PROXY_HOPS=2 behind two proxies). Exposed directly, a client could fake its own address, which only changes its own display and ban.
+const ipOf = req => {
+  const c = String(req.headers['x-forwarded-for'] || '').split(',').map(s => s.trim()).filter(Boolean);
+  return (c[c.length - (+process.env.PROXY_HOPS || 1)] || req.socket.remoteAddress || '?').replace(/^::ffff:/, '').replace(/^(\d+\.\d+\.\d+\.\d+):\d+$/, '$1');
+};
+const kOf = u => (u.searchParams.get('k') || '').slice(0, 64), pOf = u => u.searchParams.get('p') || '';
+const same = (a, b) => a.length === b.length && crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
+// 200 = may sit down, 401 = password needed or wrong, 403 = removed, 429 = too many wrong passwords. ponytail: the ban is by address and tab, so a shared address or a new device gets around it; the password is the stronger lock.
+const admit = (room, id, k, p, ip) => {
+  if (k && k === room.hostK) return 200;                          // the host is never locked out of their own room
+  if (room.ban.has(ip) || room.ban.has(k)) return 403;
+  if (!room.pw || (k && (room.who.get(id) || {}).k === k)) return 200;   // no password, or already seated (a reconnect)
+  const f = room.fails.get(ip), live = f && Date.now() < f.t;
+  if (live && f.n >= 8) return 429;
+  if (p && same(p, room.pw)) return 200;
+  if (p) room.fails.set(ip, { n: (live ? f.n : 0) + 1, t: Date.now() + 6e5 });
+  return 401;
+};
+// everyone gets the list of who is here; only the host's copy carries addresses
+const roster = room => {
+  const host = id => !!room.hostK && room.who.get(id).k === room.hostK;
+  for (const [to, res] of room.peers) {
+    const peers = [...room.peers.keys()].map(id => ({ id, host: host(id), ...(host(to) && { ip: room.who.get(id).ip }) }));
+    res.write('data: ' + JSON.stringify({ t: 'room', peers, locked: !!room.pw }) + '\n\n');
+  }
+};
+
+// --- voice relay (TURN) from a provider: Cloudflare or Metered. Fetched here so an account secret never reaches a browser.
+// CF_TURN_KEY_ID + CF_TURN_API_TOKEN (Cloudflare Realtime TURN)  or  METERED_URL (the full .../api/v1/turn/credentials?apiKey=... link)
+let rc = { at: 0, v: null };
+const provider = async () => {
+  const { CF_TURN_KEY_ID: id, CF_TURN_API_TOKEN: tok, METERED_URL: mt } = process.env;
+  if (!(id && tok) && !mt) return null;
+  if (rc.v && Date.now() - rc.at < 36e5) return rc.v;           // credentials last 24 h, so an hour of caching is safe
+  const signal = AbortSignal.timeout(8000);
+  let list;
+  if (id && tok) {
+    const r = await fetch(`${process.env.CF_TURN_API || 'https://rtc.live.cloudflare.com'}/v1/turn/keys/${encodeURIComponent(id)}/credentials/generate-ice-servers`,
+      { method: 'POST', headers: { authorization: 'Bearer ' + tok, 'content-type': 'application/json' }, body: '{"ttl":86400}', signal });
+    if (!r.ok) throw new Error('cloudflare ' + r.status);
+    list = (await r.json()).iceServers;
+  } else {
+    const r = await fetch(mt, { signal });
+    if (!r.ok) throw new Error('metered ' + r.status);
+    list = await r.json();
+  }
+  // Cloudflare's port 53 is blocked in browsers and only slows ICE down
+  const v = [].concat(list).map(s => ({ ...s, urls: [].concat(s.urls).filter(u => !/:53(\?|$)/.test(u)) })).filter(s => s.urls.length);
+  if (!v.length) throw new Error('no servers returned');
+  return rc = { at: Date.now(), v }, v;
 };
 
 // --- proxy: reaches streams/playlists/APIs that block CORS or are plain http. Only for live rooms. ---
@@ -114,42 +125,49 @@ http.createServer((req, res) => {
     return fs.readFile(__dirname + '/hls.min.js', (err, d) => err ? res.writeHead(404).end() : res.writeHead(200, { 'content-type': 'text/javascript', 'cache-control': 'max-age=86400' }).end(d));
   const r = u.searchParams.get('r'), id = u.searchParams.get('id');
 
-  if (u.pathname === '/relay') // default voice relay (TURN/STUN) for live rooms: relay.json and/or env providers. ponytail: anyone who opens a room can read it, so use a throwaway free-tier login
-    return !rooms.has(r) ? res.writeHead(403).end() : relayServers().then(l => l.length ? res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(l)) : res.writeHead(404).end());
+  if (u.pathname === '/relay') { // default voice relay (TURN): a provider (above) if configured, else relay.json. Only for live rooms. ponytail: anyone who opens a room can read it, so use a throwaway free-tier login
+    if (!rooms.has(r)) return res.writeHead(403).end();
+    const J = { 'content-type': 'application/json', 'cache-control': 'no-store' };
+    const file = () => fs.readFile(process.env.RELAY_FILE || __dirname + '/relay.json', (err, d) => err ? res.writeHead(404).end() : res.writeHead(200, J).end(d));
+    return provider().then(v => v ? res.writeHead(200, J).end(JSON.stringify(v)) : file(), e => (console.error('relay provider:', e.message), file()));
+  }
 
-  const ht = (u.searchParams.get('ht') || id || '').slice(0, 64), pw = (u.searchParams.get('pw') || '').slice(0, 128);
-  if (u.pathname === '/info') { // what the join screen needs: is there a password, and would mine get me in
-    const room = rooms.get(r);
-    return res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify({ n: room ? room.peers.size : 0, locked: !!(room && room.lock),
-      ok: !room || !room.lock || room.allowed.has(ht) || same(pw, room.lock), banned: !!(room && room.banned.has(ht)) }));
+  if (u.pathname === '/lock') { // GET: is the room locked, and would this person get in (code as in admit). POST: the host sets or clears the password
+    const room = rooms.get(r), k = kOf(u), p = pOf(u);
+    if (req.method === 'POST') {
+      if (!room || !k || k !== room.hostK) return res.writeHead(403).end();
+      if (!/^([\w-]{43})?$/.test(p)) return res.writeHead(400).end();
+      room.pw = p || null; roster(room);
+      return res.writeHead(204).end();
+    }
+    return res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify({ locked: !!(room && room.pw), code: room ? admit(room, id, k, p, ipOf(req)) : 200 }));
   }
-  if (u.pathname === '/kick' && req.method === 'POST') { // host only, proven by the secret token, not by the public id
-    const room = rooms.get(r), to = u.searchParams.get('to'), t = room && room.peers.get(to);
-    if (!isHost(room, ht)) return res.writeHead(403).end();
-    if (!t || room.hts.get(to) === room.hostToken) return res.writeHead(404).end();
-    const h = room.hts.get(to); room.banned.add(h); room.allowed.delete(h);
+
+  if (u.pathname === '/kick' && req.method === 'POST') { // host only: remove someone and keep their address and browser tab out
+    const room = rooms.get(r), k = kOf(u), who = u.searchParams.get('who'), w = room && room.who.get(who);
+    if (!room || !k || k !== room.hostK) return res.writeHead(403).end();
+    if (!w || w.k === room.hostK) return res.writeHead(404).end();
+    const t = room.peers.get(who);
+    if (w.ip !== room.hostIp) room.ban.add(w.ip);   // not when they share an address with the host (same home network)
+    if (w.k) room.ban.add(w.k);
+    room.peers.delete(who); room.who.delete(who);
     t.write('data: {"t":"kicked"}\n\n'); t.end();
-    room.peers.delete(to); room.ips.delete(to); room.hts.delete(to);
-    roster(room); return res.writeHead(204).end();
-  }
-  if (u.pathname === '/lock' && req.method === 'POST') { // host sets or removes the room password; the body is the browser-derived proof, never the password itself
-    const room = rooms.get(r); let b = '';
-    if (!isHost(room, ht)) return res.writeHead(403).end();
-    req.on('data', c => { b += c; if (b.length > 1000) req.destroy(); }).on('end', () => {
-      try { const p = JSON.parse(b).pw; room.lock = typeof p === 'string' && p ? p.slice(0, 128) : null; roster(room); res.writeHead(204).end(); } catch { res.writeHead(400).end(); }
-    });
-    return;
+    bcast(room, { t: 'n', n: room.peers.size }); roster(room);
+    return res.writeHead(204).end();
   }
 
   if (u.pathname === '/events') {
     if (!r || !id || r.length > 64) return res.writeHead(400).end();
-    const room = rooms.get(r) || rooms.set(r, newRoom()).get(r);
-    if (!room.peers.size && !room.hostToken) { room.hostToken = ht; room.lock = pw || null; } // the first one in is the host, and may set the password
-    else if (room.banned.has(ht)) return res.writeHead(403).end();
-    else if (room.lock && !room.allowed.has(ht) && !same(pw, room.lock)) return res.writeHead(403).end();
+    const k = kOf(u), ip = ipOf(req);
+    const room = rooms.get(r) || rooms.set(r, newRoom(k)).get(r);
+    if ((room.who.get(id) || {}).k && room.who.get(id).k !== k) return res.writeHead(403).end(); // that seat belongs to another tab
+    const code = admit(room, id, k, pOf(u), ip);
+    if (code !== 200) return res.writeHead(code).end();
     if (room.peers.size >= 2 && !room.peers.has(id)) return res.writeHead(403).end(); // two people per room
+    clearTimeout(room.gone);
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', 'x-accel-buffering': 'no' });
-    room.peers.set(id, res); room.allowed.add(ht); room.hts.set(id, ht); room.ips.set(id, ipOf(req));
+    room.peers.set(id, res); room.who.set(id, { k, ip });
+    if (k && k === room.hostK) room.hostIp = ip;
     res.write(':ok\n\n');
     // replay current video + playback position so late joiners catch up
     if (room.pl) res.write('data: ' + JSON.stringify(room.pl) + '\n\n');
@@ -161,18 +179,22 @@ http.createServer((req, res) => {
       s.age = Date.now() - at; // the client adds this to the (encrypted) position
       res.write('data: ' + JSON.stringify(s) + '\n\n');
     }
+    bcast(room, { t: 'n', n: room.peers.size });
     roster(room);
     const ka = setInterval(() => res.write(':\n\n'), 25000);
     req.on('close', () => {
       clearInterval(ka);
       if (room.peers.get(id) !== res) return; // a reconnect already replaced this connection
-      room.peers.delete(id); room.ips.delete(id); room.hts.delete(id);
-      if (room.peers.size) roster(room);
+      room.peers.delete(id); room.who.delete(id);
+      if (room.peers.size) { bcast(room, { t: 'n', n: room.peers.size }); roster(room); }
+      else if (room.pw) room.gone = setTimeout(() => rooms.get(r) === room && !room.peers.size && rooms.delete(r), 6e4); // a locked room survives the host's page reload; ponytail: a server restart still opens it
       else rooms.delete(r);
     });
   } else if (u.pathname === '/send' && req.method === 'POST') {
     const room = rooms.get(r);
     if (!room) return res.writeHead(404).end();
+    const w = room.who.get(id);
+    if (!w || (w.k && w.k !== kOf(u))) return res.writeHead(403).end(); // only someone seated in the room can speak into it
     let b = '';
     req.on('data', c => { b += c; if (b.length > 3e6) req.destroy(); }).on('end', () => {
       try {
@@ -189,4 +211,4 @@ http.createServer((req, res) => {
       res.writeHead(204).end();
     });
   } else res.writeHead(200, { 'content-type': 'text/html' }).end(page);
-}).listen(process.env.PORT || 3000, process.env.HOST || '127.0.0.1', () => console.log(`Up on ${process.env.HOST || '127.0.0.1'}:${process.env.PORT || 3000}`)); // localhost only; the tunnel/port forward reaches it from there
+}).listen(process.env.PORT || 3000, process.env.HOST || '0.0.0.0', () => console.log(`Up on ${process.env.HOST || '0.0.0.0'}:${process.env.PORT || 3000}`)); // localhost only; the tunnel/port forward reaches it from there
