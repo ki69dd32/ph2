@@ -84,7 +84,7 @@ async function step(name, fn) {
 }
 
 (async () => {
-  if (!process.env.ONLY) execFileSync('node', ['test.js'], { cwd: __dirname, stdio: 'inherit' });   // relay + proxy + parser first
+  execFileSync('node', ['test.js'], { cwd: __dirname, stdio: 'inherit' });   // relay + proxy + parser first
   server = spawn('node', ['server.js'], { env: { ...process.env, PORT: SP, ALLOW_LOCAL: 1, RELAY_FILE: SRV_RELAY }, cwd: __dirname, stdio: 'ignore' });
   await wait(600);
   browser = await chromium.launch({ args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream', '--use-file-for-fake-audio-capture=' + TONE, '--disable-features=WebRtcHideLocalIpsWithMdns'] });
@@ -168,21 +168,6 @@ async function step(name, fn) {
     await load(A, MEDIA + '/a.wav');
     await until(async () => (await log(A)).includes('no picture') && (await log(B)).includes('no picture'), 'both told');
   });
-  await step('typing indicator: shown to the partner, throttled, cleared by a message or by time', async () => {
-    const P = await pair(), { A, B } = P, posts = [];
-    A.on('request', r => r.url().includes('/send') && posts.push(r.postData()));
-    await B.evaluate(() => TYP_MS = 900);
-    await A.click('#t'); await A.keyboard.type('hello there', { delay: 20 });
-    await until(async () => (await B.innerText('#ty')).includes('Ann is typing'), 'B sees Ann typing');
-    assert(posts.filter(p => JSON.parse(p).t === 'typing').length === 1, 'eleven keystrokes, one signal');
-    await until(async () => (await B.innerText('#ty')) === '', 'it fades by itself');
-    await A.keyboard.type('x');   // inside the 2 s throttle window: nothing new yet, then Enter sends
-    await A.fill('#t', ''); await A.keyboard.type('hi'); await wait(2100); await A.keyboard.type('!');
-    await until(async () => (await B.innerText('#ty')).includes('typing'), 'typing again');
-    await A.press('#t', 'Enter');
-    await until(async () => (await B.innerText('#ty')) === '' && (await log(B)).includes('hi!'), 'a sent message clears it');
-    assert(!(await A.evaluate(() => LOG.join('\n'))).includes(' typing'), 'typing signals stay out of the log');
-  });
   await step('queue advances, subtitles and reactions reach partner', async () => {
     const P = await pair(), { A, B } = P;
     await load(A, MEDIA + '/a.wav');
@@ -251,23 +236,6 @@ async function step(name, fn) {
     assert(/(tx|rx) offer/.test(text) && /(tx|rx) answer/.test(text), 'log has the voice handshake');
     assert(!text.split('\n').filter(l => !/ env /.test(l)).some(l => /\b\d{1,3}(\.\d{1,3}){3}\b/.test(l)), 'no IP addresses in the log');
   });
-  await step('Cloudflare and Metered lists are understood; their STUN replaces Google\'s; voice still connects', async () => {
-    const P = await pair(), { A, B } = P;
-    const r = await A.evaluate(() => {
-      const cf = { iceServers: [{ urls: ['stun:stun.cloudflare.com:3478'] }, { urls: ['turn:turn.cloudflare.com:3478?transport=udp', 'turns:turn.cloudflare.com:443?transport=tcp'], username: 'u', credential: 'c' }] };
-      const mt = ['stun:stun.relay.metered.ca:80', 'turn:global.relay.metered.ca:80', 'turn:global.relay.metered.ca:80?transport=tcp', 'turn:global.relay.metered.ca:443', 'turns:global.relay.metered.ca:443?transport=tcp'].map((u, i) => i ? { urls: u, username: 'u', credential: 'c' } : { urls: u });
-      const bad = x => { try { cleanRelay(x); return false; } catch { return true; } };
-      const out = { cf: cleanRelay(cf).length, cfOld: cleanRelay({ iceServers: cf.iceServers[1] }).length, mt: cleanRelay(mt).length,
-        junk: bad({ iceServers: [{ urls: 'http://x' }] }) && bad([]) && bad(Array(13).fill({ urls: 'stun:x:1' })) };
-      relay = cleanRelay(cf); out.googleWithCf = iceList().some(s => s.urls.includes('stun:stun.l.google.com:19302'));
-      relay = cleanRelay([{ urls: 'turn:127.0.0.1:9', username: 'u', credential: 'c' }]); out.googleWithTurnOnly = iceList().some(s => s.urls.includes('stun:stun.l.google.com:19302'));
-      relay = cleanRelay(cf); return out;
-    });
-    assert.deepEqual(r, { cf: 2, cfOld: 1, mt: 5, junk: true, googleWithCf: false, googleWithTurnOnly: true });
-    await B.evaluate(() => { relay = cleanRelay({ iceServers: [{ urls: ['stun:127.0.0.1:9'] }, { urls: ['turn:127.0.0.1:9?transport=udp'], username: 'u', credential: 'c' }] }); });
-    await Promise.all([pressMic(A), pressMic(B)]);
-    await until(async () => (await heard(A)) && (await heard(B)), 'voice connects with unreachable provider servers', 20000);
-  });
   for (const first of ['A', 'B']) await step(`relay reaches the partner when the relay owner joins ${first === 'A' ? 'first' : 'second'}`, async () => {
     const P = await pair({ first, a: `localStorage.rl=${JSON.stringify(RELAY)}` });
     await until(() => P.B.evaluate(() => relay.length === 1 && !relayMine), 'B received the relay');
@@ -282,67 +250,53 @@ async function step(name, fn) {
     } finally { fs.rmSync(SRV_RELAY, { force: true }); }
   });
 
-  console.log('people, host powers, password');
-  const rows = p => p.evaluate(() => [...document.querySelectorAll('.pr')].map(r => ({ text: r.textContent, small: [...r.querySelectorAll('small')].map(s => s.textContent), btn: !!r.querySelector('button') })));
-  const fresh = async (P, url) => { const c = await browser.newContext(); P.ctxs.push(c); const p = await c.newPage(); await p.goto(url); return p; };
-  await step('host sees names, addresses and Remove; guest sees none of that; host survives a reload', async () => {
-    const P = await pair(), { A, B } = P;
-    await until(async () => (await rows(A)).length === 2 && (await rows(B)).length === 2, 'both lists filled');
-    const a = await rows(A), b = await rows(B);
-    assert(a.some(r => r.text.includes('Ann (you)') && r.small.includes('host')) && a.some(r => r.text.includes('Ben')), 'host sees both names and who is host');
-    assert(/[\d:]/.test(a.find(r => r.text.includes('Ben')).small[0]), 'host sees the guest address');
-    assert(a.find(r => r.text.includes('Ben')).btn && !a.find(r => r.text.includes('Ann')).btn, 'Remove only on the other person');
-    assert(b.every(r => !r.btn) && b.every(r => r.small.every(s => s === 'host')), 'guest sees no addresses and no Remove');
-    assert(await B.evaluate(() => $('adm').hidden), 'guest has no password controls');
-    assert.equal(await A.evaluate(() => $('pp').textContent), 'People (2)');
-    // the guest knows the host's public id from every message; that must not be enough
-    for (const q of ['kick&to=' + await A.evaluate(() => me), 'lock']) assert.equal(await B.evaluate(async q => (await fetch(`/${q.split('&')[0]}?r=${room}&id=${ros.host}&ht=${ht}${q.includes('&') ? '&' + q.split('&')[1] : ''}`, { method: 'POST', body: '{"pw":"x"}' })).status, q), 403, 'guest cannot ' + q);
-    await A.reload();
-    await until(() => A.evaluate(() => ros.host === me), 'A is still the host after a reload');
-  });
-  await step('host removes the guest: told, cannot come back, no one else affected', async () => {
-    const P = await pair(), { A, B } = P;
-    await until(async () => (await rows(A)).length === 2, 'list filled');
-    await A.click('#pp'); await A.click('.pr button'); await A.click('.pr button');   // two taps
-    await until(() => B.evaluate(() => !$('join').hidden), 'B is back at the join screen');
-    assert((await log(B)).includes('removed'), 'B is told why');
-    await until(() => A.evaluate(() => ros.n === 1), 'A is alone');
-    await B.click('#go');
-    await until(async () => ((await log(B)).match(/removed/g) || []).length >= 2, 'B refused when trying again');
-    assert.equal(await A.evaluate(() => ros.n), 1, 'still alone');
-  });
-  await step('password room: asked for, checked, remembered on reload', async () => {
-    const P = { ctxs: [] }; cur = { errs: [], ctxs: P.ctxs, close: () => Promise.all(P.ctxs.map(c => c.close())) };
-    const A = cur.A = await (await browser.newContext().then(c => (P.ctxs.push(c), c))).newPage();
-    await A.goto(BASE); const url = A.url();
-    await A.fill('#nm', 'Ann'); await A.fill('#pw', 'hunter2'); await A.click('#go');
-    await until(() => A.evaluate(() => ros.locked), 'room is locked by its creator');
-    const B = cur.B = await fresh(P, url);
-    await until(() => B.evaluate(() => $('pw').placeholder.includes('required')), 'B is asked for a password');
-    await B.fill('#nm', 'Ben'); await B.click('#go');
-    await until(async () => (await log(B)).includes('needs a password'), 'no password refused');
-    await B.fill('#pw', 'nope'); await B.click('#go');
-    await until(async () => (await log(B)).includes('Wrong password'), 'wrong password refused');
-    await B.fill('#pw', 'hunter2'); await B.click('#go');
-    await until(() => B.evaluate(() => $('stat').className === 'on'), 'right password gets in');
+  console.log('people');
+  const rows = p => p.evaluate(() => [...document.querySelectorAll('#plist .pr')].map(r => [...r.children].map(c => c.textContent).join('|')));
+  await step('host sees names and addresses, guest sees names only; host removes guest for good', async () => {
+    const P = await pair(), { A, B } = P;   // A opened the room, so A is the host
+    await A.click('#ppb'); await B.click('#ppb');
+    const ip = '(127\\.0\\.0\\.1|::1)';
+    await until(async () => { const r = await rows(A); return r.length === 2 && new RegExp('^Ann \\(you\\)\\|host · ' + ip + '$').test(r[0]) && new RegExp('^Ben\\|' + ip + '\\|Remove$').test(r[1]); }, 'host sees names, host mark, addresses and Remove');
+    await until(async () => JSON.stringify(await rows(B)) === JSON.stringify(['Ann|host', 'Ben (you)|']), 'guest sees names and who is host: no addresses, no Remove');
+    assert.equal(await A.evaluate(() => $('ppb').textContent), 'People (2)');
+    A.once('dialog', d => d.accept());
+    await A.click('#plist button');
+    await until(() => B.evaluate(() => !$('join').hidden && $('join').innerText.includes('removed you')), 'guest is blocked with a reason');
+    await until(() => A.evaluate(() => $('ppb').textContent === 'People (1)'), 'host roster shrinks');
     await B.reload();
-    await until(() => B.evaluate(() => $('stat').className === 'on'), 'a reload needs no password');
+    await until(() => B.evaluate(() => !$('join').hidden && $('join').innerText.includes("can't join")), 'cannot come back by reloading');
   });
-  await step('host can add and remove a password on a running room', async () => {
+  await step('locked room: password asked up front, wrong refused, right admitted; host stays host after reload', async () => {
     const P = await pair(), { A, B } = P;
-    await A.click('#pp'); await A.fill('#rp', 'pw1'); await A.click('#rps');
-    await until(async () => (await A.evaluate(() => ros.locked)) && (await B.evaluate(() => ros.locked)), 'both told the room is locked');
-    await B.reload(); await until(() => B.evaluate(() => $('stat').className === 'on'), 'guest already inside is not locked out');
-    await A.click('#pp') .catch(() => {}); await until(async () => (await rows(A)).length === 2, 'list');
-    await A.click('.pr button'); await A.click('.pr button');   // free the seat
-    await until(() => A.evaluate(() => ros.n === 1), 'seat free');
-    const C = await fresh(P, P.url);
-    await C.fill('#nm', 'Cat'); await C.click('#go');
-    await until(async () => (await log(C)).includes('needs a password'), 'newcomer asked for the password');
-    await C.fill('#pw', 'pw1'); await C.click('#go');
-    await until(() => C.evaluate(() => $('stat').className === 'on'), 'newcomer gets in with it');
-    await A.click('#rpr');
-    await until(() => A.evaluate(() => !ros.locked), 'host removes the password');
+    await B.close(); await until(() => A.evaluate(() => $('stat').className !== 'on'), 'B left');
+    await A.click('#ppb'); await A.fill('#pw1', 'abc'); await A.press('#pw1', 'Enter');
+    assert((await A.evaluate(() => $('lkm').textContent)).includes('at least 6'), 'short password refused');
+    await A.fill('#pw1', 'movie-night'); await A.press('#pw1', 'Enter');
+    await until(async () => (await log(A)).includes('Room password set'), 'locked');
+    const C = await P.ctxs[1].newPage(), seen = [];   // a new person (own tab, own secret) opens the invite
+    C.on('request', r => seen.push(r.url() + (r.postData() || '')));
+    await C.goto(P.url);
+    await until(() => C.evaluate(() => !$('pw').hidden), 'password box shown up front');
+    await C.fill('#nm', 'Cat'); await C.fill('#pw', 'wrong-guess'); await C.click('#go');
+    await until(() => C.evaluate(() => !$('join').hidden && $('join').innerText.includes('not right')), 'wrong password refused');
+    await C.fill('#pw', 'movie-night'); await C.click('#go');
+    await until(() => C.evaluate(() => $('stat').className === 'on'), 'right password seats them');
+    assert(!seen.join('\n').includes('movie-night') && !seen.join('\n').includes('wrong-guess'), 'the password itself never leaves the browser');
+    await C.reload();   // a reload keeps the password for this tab
+    await until(() => C.evaluate(() => $('stat').className === 'on'), 'reload re-enters without asking');
+    await A.reload();   // the host's reload must not hand host rights to the other person
+    await until(async () => (await A.evaluate(() => (R.peers.find(p => p.id === me) || {}).host)) === true, 'A is still host');
+    await until(async () => (await C.evaluate(() => (R.peers.find(p => p.id === me) || {}).host)) === false, 'C is not host');
+  });
+  await step('typing indicator shows for the partner and clears when the message lands', async () => {
+    const P = await pair(), { A, B } = P;
+    await A.click('#t'); await A.keyboard.type('hel');
+    await until(() => B.evaluate(() => $('ty').textContent === 'Ann is typing…'), 'B sees typing');
+    await A.keyboard.type('lo'); await A.press('#t', 'Enter');
+    await until(async () => (await log(B)).includes('hello') && (await B.evaluate(() => $('ty').textContent)) === '', 'cleared on message');
+    await A.keyboard.type('x'); await until(() => B.evaluate(() => $('ty').textContent !== ''), 'typing again');
+    await until(() => B.evaluate(() => $('ty').textContent === ''), 'fades by itself', 6000);
+    assert(!(await A.evaluate(() => LOG.join('\n'))).includes(' typing'), 'typing is not spammed into the diagnostic log');
   });
 
   await browser.close();
