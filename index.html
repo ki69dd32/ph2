@@ -69,19 +69,12 @@ form{display:flex;gap:8px}
 .msg b{display:block;font-size:12px;color:var(--dim);font-weight:500}
 .msg.me{align-self:flex-end;background:rgba(224,170,85,.16);border-radius:16px 16px 4px 16px}
 
-#ty{min-height:18px;font-style:italic}
 .tg{display:flex;align-items:center;gap:6px;font-size:14px;color:var(--dim);cursor:pointer}
 .tg input{flex:none;width:16px;height:16px;padding:0;accent-color:var(--brass)}
 
 textarea{font:inherit;color:inherit;border:1px solid var(--line);background:rgba(255,255,255,.04);border-radius:10px;padding:9px 16px;resize:vertical;width:100%;outline:0}
 textarea:focus{border-color:var(--brass)}
 dialog{overflow:auto}
-.tk-main p.sm{font-size:13px}
-#pl{display:flex;flex-direction:column;gap:4px}
-.pr{display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:8px;background:rgba(255,255,255,.04)}
-.pr b{font-weight:600;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.pr small{color:var(--dim);white-space:nowrap}
-.pr button{padding:3px 12px;font-size:13px}
 
 /* channels dialog */
 dialog{margin:auto;width:min(640px,94vw);max-height:86dvh;background:var(--velvet);color:var(--ivory);border:1px solid var(--line);border-radius:14px;padding:20px;box-shadow:0 30px 100px rgba(0,0,0,.6)}
@@ -115,6 +108,13 @@ h2{font:600 22px/1.1 var(--serif);letter-spacing:-.01em}
 .tk-stub{width:100px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;border-left:2px dashed rgba(20,7,13,.35);font-size:13px;color:#5b3a46}
 .tk-stub b{writing-mode:vertical-rl;font:600 22px var(--serif);letter-spacing:.14em;color:var(--ink)}
 
+/* people dialog + typing line */
+#ty{min-height:18px;font-size:13px;font-style:italic;color:var(--dim)}
+.pr{display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:8px}
+.pr span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pr small{color:var(--dim)}
+.pr button{padding:3px 12px;font-size:14px}
+
 @media(max-width:800px){main{grid-template-columns:1fr;grid-template-rows:auto 1fr;overflow:auto;height:auto;padding:14px;gap:16px}#stage{aspect-ratio:16/9;flex:none}#chat{height:45vh;border-left:0;border-top:1px solid var(--line);padding:16px 0 0}.tk-main{padding:20px}.tk-stub{width:84px}.tk{--r:9px}}
 @media(prefers-reduced-motion:reduce){.fl{animation:fade 2.4s forwards}.tk{animation:none}button{transition:none}}
 </style>
@@ -125,8 +125,7 @@ h2{font:600 22px/1.1 var(--serif);letter-spacing:-.01em}
     <h1>Together</h1>
     <p>Movie night for two. Same video, same second.</p>
     <input id="nm" placeholder="Your name" maxlength="20" autocomplete="off">
-    <input id="pw" type="password" placeholder="Room password (optional)" maxlength="64" autocomplete="off">
-    <p class="sm">The host (the first one in) can see your name and IP address.</p>
+    <input id="pw" type="password" placeholder="Room password" autocomplete="off" hidden>
     <button class="p" id="go">Join the room</button>
   </div>
   <div class="tk-stub"><span>Room</span><b id="rm"></b></div>
@@ -136,8 +135,8 @@ h2{font:600 22px/1.1 var(--serif);letter-spacing:-.01em}
     <header>
       <h1>Together</h1>
       <span id="stat">Waiting for partner</span>
-      <button id="pp" type="button">People (0)</button>
       <label class="tg" title="Videos load through the Codespace, so video sites see its address instead of yours"><input type="checkbox" id="hp"> Hide my IP</label>
+      <button id="ppb">People</button>
       <button id="mic">Join voice</button>
       <button id="copy">Copy invite</button>
       <button id="lg" title="Copies a diagnostic log to send when something goes wrong. It has no chat text, passwords, invite key or IP addresses.">Copy log</button>
@@ -165,20 +164,10 @@ h2{font:600 22px/1.1 var(--serif);letter-spacing:-.01em}
   </div>
   <aside id="chat">
     <div id="log"></div>
-    <div id="ty" class="hint" aria-live="polite"></div>
+    <div id="ty"></div>
     <form id="c"><input id="t" placeholder="Say something…" autocomplete="off"><button class="p">Send</button></form>
   </aside>
 </main>
-<dialog id="ppd">
-  <div class="dh"><h2>People</h2><button type="button" id="ppx">Close</button></div>
-  <div id="pl"></div>
-  <div class="src-yt" id="adm" hidden>
-    <h2>Room password</h2>
-    <p class="hint" id="rpm"></p>
-    <div style="display:flex;gap:8px"><input id="rp" type="password" placeholder="New password" autocomplete="off"><button class="p" type="button" id="rps">Set</button><button type="button" id="rpr">Remove</button></div>
-    <p class="hint">Only people who join from now on need it. Someone you remove can't come back with the same browser. To keep others out for good, set a password. The room and its password last only while someone is in it.</p>
-  </div>
-</dialog>
 <dialog id="ch">
   <div class="dh"><h2>Channels</h2><button type="button" id="chx">Close</button></div>
   <form id="pf"><input id="pu" placeholder="Playlist link (.m3u or .m3u8)" autocomplete="off"><button class="p">Load list</button></form>
@@ -192,14 +181,24 @@ h2{font:600 22px/1.1 var(--serif);letter-spacing:-.01em}
   </div>
   <div class="src-yt">
     <h2>Voice relay</h2>
-    <textarea id="rl" rows="3" placeholder="Paste the ICE servers JSON, or your TURN provider's credentials link" autocomplete="off" spellcheck="false"></textarea>
+    <textarea id="rl" rows="3" placeholder="Paste the ICE servers JSON, or your TURN provider's credentials link (a Metered link works)" autocomplete="off" spellcheck="false"></textarea>
     <button type="button" id="rls">Save relay</button>
-    <p class="hint">Only needed when voice can't connect, for example on phone networks. It is shared with your partner over the encrypted channel. Metered: paste the credentials link from its dashboard. Cloudflare TURN can't be pasted because its logins expire: set it on the server instead.</p>
+    <p class="hint">Only needed when voice can't connect, for example on phone networks. It is shared with your partner over the encrypted channel.</p>
   </div>
   <div class="src-yt">
     <h2>Privacy</h2>
     <button type="button" id="clr">Clear my saved data</button>
     <p class="hint">Removes your name, playlist link, Invidious address and settings from this browser.</p>
+  </div>
+</dialog>
+<dialog id="pp">
+  <div class="dh"><h2>People</h2><button type="button" id="ppx">Close</button></div>
+  <div id="plist"></div>
+  <p class="hint">The host can see everyone's IP address. The host is whoever opened the room first.</p>
+  <div class="src-yt">
+    <h2>Room password</h2>
+    <form id="lkf"><input id="pw1" type="password" placeholder="New password (6 or more characters)" autocomplete="new-password"><button class="p">Lock room</button><button type="button" id="lku" hidden>Unlock</button></form>
+    <p class="hint" id="lkm"></p>
   </div>
 </dialog>
 <audio id="aud" autoplay></audio>
@@ -215,8 +214,12 @@ const rand = n => b64.enc(crypto.getRandomValues(new Uint8Array(n)));
 let [room, secret] = location.hash.slice(1).split('.');
 if (!room) { room = rand(12); secret = rand(16); location.hash = room + '.' + secret; }
 const me = rand(8);
-// ht: a secret that stays in this browser and the server. It proves you are the host (the first one in) and lets you rejoin a password room. Nobody else ever sees it.
-let ht; try { ht = localStorage['ht:' + room] || (localStorage['ht:' + room] = rand(16)); } catch { ht = rand(16); }
+// a secret this tab keeps across reloads. It proves who is the host and who may speak; it is never shown or sent to your partner.
+const tok = (() => { try { return sessionStorage['k:' + room] ||= rand(16); } catch { return rand(16); } })();
+// room password: only a slow hash of it (salted with the room and its key) leaves the browser, never the password itself
+let pv = ''; try { pv = sessionStorage['pw:' + room] || ''; } catch {}
+const verifier = async pw => b64.enc(new Uint8Array(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: new TextEncoder().encode(room + secret), iterations: 200000 },
+  await crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveBits']), 256)));
 // ---- diagnostic log: what happened and when (UTC, so two people's logs line up). Kept in memory and this tab's sessionStorage.
 // Never logged: chat text, names, the invite key, relay logins, IP addresses, full video links (host and file type only).
 const LOG = [], LK = 'log:' + room; let lsv;
@@ -233,16 +236,13 @@ const brief = (t, o) => t === 'play' || t === 'pause' ? 't=' + (+o.time).toFixed
   : t === 'turn' ? (o.servers || []).length + ' servers' : t === 'vid' ? 'w=' + o.w : t === 'subs' ? (o.vtt || '').length + ' chars' : '';
 window.addEventListener('error', e => dbg('page-error', e.message, (e.filename || '').split('/').pop() + ':' + e.lineno));
 window.addEventListener('unhandledrejection', e => dbg('page-error', 'promise', String(e.reason && e.reason.message || e.reason).slice(0, 200)));
-let KEY, warned = false, badKey = '', es, PW = '', ros = { n: 0, host: null, locked: false, peers: [] }; const names = {};
+let KEY, warned = false, badKey = '';
 if (!window.isSecureContext || !crypto.subtle) badKey = 'Encryption needs a secure (https) connection. Open the https link.';
 else if (!/^[\w-]{22}$/.test(secret || '')) badKey = 'This invite link is missing its key. Ask your partner for the full link, including the part after the #.';
 let name = ''; try { name = localStorage.n || ''; } catch {}
 $('nm').value = name; $('rm').textContent = room.slice(0, 6);
 if (badKey) { $('go').disabled = $('nm').disabled = true; document.querySelector('.tk-main p').textContent = badKey; }
 
-// the password never leaves this browser: the server only gets a slow hash of it, salted with the room
-const proofOf = async pw => b64.enc(new Uint8Array(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: new TextEncoder().encode(room), iterations: 100000 },
-  await crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveBits']), 256)));
 // AES-GCM; the message type is bound in as additional data so the server can't relabel a message
 const aad = t => new TextEncoder().encode(t);
 const seal = async (t, o) => {
@@ -259,20 +259,32 @@ const unseal = async (t, c) => {
 // ---- transport: SSE in, POST out (queued so order is preserved).
 // The type stays readable (the server needs it to store and replay state); everything else is encrypted. ----
 let sq = Promise.resolve(), rq = Promise.resolve();
-const send = ({ t, ...rest }) => (t !== 'pos' && t !== 'typing' && dbg('tx', t, brief(t, rest)), sq = sq.then(async () => fetch(`/send?r=${room}&id=${me}`, { method: 'POST', body: JSON.stringify({ t, c: await seal(t, rest) }) })).catch(e => dbg('tx-failed', t, String(e && e.message))));
+const send = ({ t, ...rest }) => (t !== 'pos' && t !== 'typing' && dbg('tx', t, brief(t, rest)), sq = sq.then(async () => fetch(`/send?r=${room}&id=${me}&k=${tok}`, { method: 'POST', body: JSON.stringify({ t, c: await seal(t, rest) }) })).catch(e => dbg('tx-failed', t, String(e && e.message))));
+let es;
+// the server said no: ask for the password, or say why not
+const denied = code => {
+  const wrong = !!pv; pv = ''; try { sessionStorage.removeItem('pw:' + room); } catch {}
+  if (code === 401) { $('pw').hidden = false; $('pw').value = ''; $('pw').focus(); }
+  else $('go').disabled = $('nm').disabled = true;
+  document.querySelector('.tk-main p').textContent = code === 401 ? (wrong ? 'That password is not right.' : 'This room has a password.') : code === 429 ? 'Too many wrong passwords. Try again in 10 minutes.' : "You can't join this room.";
+  $('join').hidden = false;
+};
 const start = async () => {
   KEY = await crypto.subtle.importKey('raw', b64.dec(secret), 'AES-GCM', false, ['encrypt', 'decrypt']);
-  es = new EventSource(`/events?r=${room}&id=${me}&ht=${ht}&pw=${encodeURIComponent(PW)}`);
+  const q = `r=${room}&id=${me}&k=${tok}&p=${pv}`;
+  const c = await fetch('/lock?' + q).then(r => r.json()).catch(() => ({}));   // asks first, because an event stream can't tell us why it was refused
+  if (c.code && c.code !== 200) return denied(c.code);
+  es = new EventSource('/events?' + q);
   es.onopen = () => {
     dbg('sse', 'open');
     send({ t: 'hello', name });
     // the server's default relay (relay.json); one you saved yourself wins
     fetch('/relay?r=' + room).then(r => r.ok && r.json()).then(j => { if (j && !relayMine) relay = cleanRelay(j); }).catch(() => {});
   };
-  es.onerror = () => { dbg('sse', 'error, readyState ' + es.readyState); if (es.readyState === 2) refused(); };
+  es.onerror = () => { dbg('sse', 'error, readyState ' + es.readyState); if (es.readyState === 2) add('', 'Could not join. This room may already have two people.'); };
   es.onmessage = e => rq = rq.then(async () => {
     const m = JSON.parse(e.data);
-    if (m.t === 'n' || m.t === 'kicked') return handle(m);
+    if (m.t === 'n' || m.t === 'room' || m.t === 'kicked') return handle(m);   // from the server, not from your partner
     let p;
     try { p = await unseal(m.t, m.c); }
     catch { dbg('rx-undecryptable', m.t); if (!warned) { warned = true; add('', "Couldn't read a message. Make sure you both opened the same full invite link."); } return; }
@@ -489,11 +501,7 @@ const add = (who, text, mine) => {
   try { sessionStorage[CK] = JSON.stringify(hist); } catch {}
   if (stage.classList.contains('fs')) toast(who ? who + ': ' + text : text);
 };
-// typing: a small signal at most every 2 s while there is text in the box; it fades by itself, and a sent message clears it
-let TYP_MS = 4000, lastTyp = 0, tyT;
-const tyIn = e => { if (e.target.value && Date.now() - lastTyp > 2000) { lastTyp = Date.now(); send({ t: 'typing', name }); } };
-$('t').addEventListener('input', tyIn); $('fi').addEventListener('input', tyIn);
-const say = s => { s = s.trim(); if (s) { lastTyp = 0; add('You', s, 1); send({ t: 'chat', name, text: s }); } };
+const say = s => { s = s.trim(); if (s) { add('You', s, 1); send({ t: 'chat', name, text: s }); tyAt = 0; } };   // tyAt: the next message shows typing at once
 const fly = e => {
   const s = document.createElement('span'); s.className = 'fl'; s.textContent = e;
   s.style.left = 8 + Math.random() * 80 + '%'; s.onanimationend = () => s.remove(); $('fx').append(s);
@@ -516,8 +524,9 @@ let pc, mic, peerV, rseen = new Set();   // rseen: candidate types our partner s
 // ---- voice relay (TURN): only needed when two networks can't reach each other directly (typical on phones) ----
 let relay = [], relayMine = false;
 const cleanRelay = x => {
-  const a = [].concat(Array.isArray(x) ? x : (x && x.iceServers) || []);   // Cloudflare answers with a list; its older docs showed one object
-  if (!a.length || a.length > 12) throw 0;
+  let a = Array.isArray(x) ? x : x && x.iceServers;
+  if (a && !Array.isArray(a)) a = [a];   // Cloudflare's older API returns one object, not a list
+  if (!Array.isArray(a) || !a.length || a.length > 8) throw 0;
   const r = a.map(s => {
     const u = [].concat(s.urls || s.url || []);
     if (!u.length || !u.every(w => /^(turns?|stuns?):/i.test(w))) throw 0;
@@ -530,12 +539,10 @@ const cleanRelay = x => {
   return r;
 };
 try { relay = cleanRelay(JSON.parse(localStorage.rl || 'null')); relayMine = true; } catch {}
-// a provider that brings its own STUN (Cloudflare, Metered) replaces Google's, so Google doesn't see your address
-const iceList = () => relay.some(s => s.urls.some(u => /^stuns?:/i.test(u))) ? relay : [{ urls: 'stun:stun.l.google.com:19302' }, ...relay];
 const mk = () => {
   pc && pc.close(); rseen = new Set();
-  const p = pc = new RTCPeerConnection({ iceServers: iceList() }), seen = new Set(), bad = new Set();
-  dbg('voice', 'new connection; mic', !!mic, '; servers', iceList().flatMap(s => s.urls).map(u => u.replace(/\?.*/, '') + (/transport=tcp/.test(u) ? ' (tcp)' : '')).join(' '));
+  const p = pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }, ...relay] }), seen = new Set(), bad = new Set();
+  dbg('voice', 'new connection; mic', !!mic, '; servers', ['stun:stun.l.google.com:19302', ...relay.flatMap(s => s.urls)].map(u => u.replace(/\?.*/, '') + (/transport=tcp/.test(u) ? ' (tcp)' : '')).join(' '));
   p.onsignalingstatechange = () => p === pc && dbg('voice', 'signaling', p.signalingState);
   p.onicegatheringstatechange = () => p === pc && dbg('voice', 'gathering', p.iceGatheringState);
   p.onconnectionstatechange = () => p === pc && dbg('voice', 'connection', p.connectionState);
@@ -605,9 +612,14 @@ async function handle(m) {
   if (m.from) peerV = m.from;
   if (m.t !== 'pos' && m.t !== 'typing') dbg('rx', m.t, m.t === 'n' ? m.n + ' in room' : brief(m.t, m) + (m.age ? ' age=' + m.age + 'ms' : ''));
   switch (m.t) {
-    case 'kicked': leave('The host removed you from this room.'); break;
+    case 'room': R.peers = Array.isArray(m.peers) ? m.peers : []; R.locked = !!m.locked; drawPeople(); break;
+    case 'kicked':   // the server removed us: stop everything and block the page
+      es.close(); vid = null; want = false; stopHls(); v.pause(); v.removeAttribute('src'); v.load(); try { y && y.destroy(); } catch {}
+      pc && pc.close(); pc = null; mic && mic.getTracks().forEach(t => t.stop());
+      $('go').disabled = $('nm').disabled = true; $('pw').hidden = true; document.querySelector('.tk-main p').textContent = 'The host removed you from this room.'; $('join').hidden = false;
+      break;
+    case 'typing': $('ty').textContent = (names[m.from] || 'Your partner') + ' is typing…'; clearTimeout(tyT); tyT = setTimeout(() => $('ty').textContent = '', 3500); break;
     case 'n': {
-      ros = m; renderPeople();
       const two = m.n > 1;
       $('stat').textContent = two ? 'Together' : 'Waiting for partner'; $('stat').className = two ? 'on' : '';
       if (!two && hold) { hold = false; $('wt').hidden = true; if (want) go(() => { lock(); P.play(); }); }  // partner left mid-buffer
@@ -634,10 +646,9 @@ async function handle(m) {
     case 'subs': setSubs(m.vtt); add('', '💬 Subtitles loaded'); break;
     case 'pl': loadList(m.url, true); break;
     case 'react': fly(String(m.e).slice(0, 4)); break;
-    case 'chat': $('ty').textContent = ''; clearTimeout(tyT); add(m.name, m.text); break;
-    case 'typing': $('ty').textContent = String(m.name || 'Your partner').slice(0, 20) + ' is typing…'; clearTimeout(tyT); tyT = setTimeout(() => $('ty').textContent = '', TYP_MS); break;
+    case 'chat': add(m.name, m.text); $('ty').textContent = ''; break;
     case 'hello':   // greet each new partner once, both ways: hello is lost if the other side isn't connected yet
-      names[m.from] = String(m.name || '').slice(0, 20); renderPeople();
+      if (m.name) { names[m.from] = String(m.name).slice(0, 20); drawPeople(); }
       if (m.from === greeted) break;
       greeted = m.from;
       if (relayMine) send({ t: 'turn', servers: relay });   // relay first, so the caller has it
@@ -660,14 +671,15 @@ setInterval(() => { if (ok && want && !hold && !selfBuf && P.playing() && !P.liv
 // the join tap is the user gesture that lets phones start media later on remote commands
 $('join').onsubmit = async e => {
   e.preventDefault();
-  name = $('nm').value.trim() || 'Guest'; names[me] = name;
-  PW = $('pw').value ? await proofOf($('pw').value) : '';
+  $('aud').play().catch(() => {});   // not the video: pre-playing it made it start later without telling your partner. First, while the tap still counts.
+  name = $('nm').value.trim() || 'Guest';
   try { localStorage.n = name; } catch {}
+  if (!$('pw').hidden && $('pw').value) { pv = await verifier($('pw').value); try { sessionStorage['pw:' + room] = pv; } catch {} }
   $('join').hidden = true;
   try { sessionStorage['joined:' + room] = '1'; } catch {}
-  $('aud').play().catch(() => {});   // not the video: pre-playing it made it start later without telling your partner
   start();
 };
+fetch('/lock?r=' + room).then(r => r.json()).then(j => $('pw').hidden = !j.locked).catch(() => {});   // locked room: ask for the password up front
 $('f').onsubmit = e => {
   e.preventDefault();
   const s = $('u').value.trim(); if (!valid(s)) return;
@@ -691,6 +703,43 @@ $('sf').onchange = async e => {
 };
 $('c').onsubmit = e => { e.preventDefault(); say($('t').value); $('t').value = ''; };
 $('ff').onsubmit = e => { e.preventDefault(); say($('fi').value); $('fi').value = ''; };
+// ---- typing indicator: a throttled, encrypted ping while you type ----
+let tyAt = 0, tyT;
+const typing = e => e.target.value && Date.now() - tyAt > 2500 && (tyAt = Date.now(), send({ t: 'typing' }));
+$('t').oninput = $('fi').oninput = typing;
+// ---- people: who is here, remove someone (host), room password (host). The server decides who is host and enforces it. ----
+const R = { peers: [], locked: false }, names = {};
+const host = () => R.peers.some(p => p.id === me && p.host);
+function drawPeople() {
+  $('ppb').textContent = 'People (' + R.peers.length + ')';
+  $('plist').replaceChildren(...R.peers.map(p => {
+    const d = document.createElement('div'), n = document.createElement('span'), s = document.createElement('small');
+    const who = p.id === me ? name + ' (you)' : names[p.id] || 'Guest';
+    d.className = 'pr'; n.textContent = who; s.textContent = [p.host && 'host', p.ip].filter(Boolean).join(' · ');
+    d.append(n, s);
+    if (host() && p.id !== me) {
+      const b = document.createElement('button'); b.type = 'button'; b.textContent = 'Remove';
+      b.onclick = () => confirm(`Remove ${who}? They won't be able to come back from this address.`) && kick(p.id, who);
+      d.append(b);
+    }
+    return d;
+  }));
+  $('lkf').hidden = !host(); $('lku').hidden = !R.locked;
+  $('lkf').querySelector('.p').textContent = R.locked ? 'Change password' : 'Lock room';
+  $('lkm').textContent = host() ? (R.locked ? 'This room has a password. New people need it; the people already here stay. Tell your partner the password yourself.' : 'No password: anyone with the invite link can join.')
+    : R.locked ? 'This room has a password. Only the host can change it.' : 'Only the host can set a password.';
+}
+const kick = async (id, who) => add('', (await fetch(`/kick?r=${room}&k=${tok}&who=${id}`, { method: 'POST' }).catch(() => ({}))).ok ? who + ' was removed.' : "Couldn't remove them.");
+const setLock = async pw => {
+  const r = await fetch(`/lock?r=${room}&k=${tok}&p=${pw ? await verifier(pw) : ''}`, { method: 'POST' }).catch(() => ({}));
+  add('', r.ok ? (pw ? 'Room password set.' : 'Room password removed.') : "Couldn't change the password.");
+};
+$('lkf').onsubmit = e => { e.preventDefault(); const s = $('pw1').value; if (s.length < 6) return $('lkm').textContent = 'Use at least 6 characters.'; $('pw1').value = ''; setLock(s); };
+$('lku').onclick = () => setLock('');
+$('ppb').onclick = () => $('pp').showModal();
+$('ppx').onclick = () => $('pp').close();
+$('pp').onclick = e => { if (e.target === $('pp')) $('pp').close(); };
+drawPeople();
 // ---- channels (IPTV playlist) + Invidious setting ----
 // M3U-START
 const parseM3u = text => {
@@ -750,7 +799,7 @@ $('rls').onclick = async () => {
   send({ t: 'turn', servers: relay });
   if (mic) { send({ t: 'voice' }); if (peerV && me < peerV) call(); }   // retry the call with the relay
 };
-$('clr').onclick = () => { relay = []; relayMine = false; hist = []; try { localStorage.clear(); sessionStorage.clear(); } catch {} $('pu').value = $('iv').value = ''; $('hp').checked = false; add('', 'Saved data cleared from this browser.'); };
+$('clr').onclick = () => { relay = []; relayMine = false; hist = []; try { localStorage.clear(); sessionStorage.clear(); sessionStorage['k:' + room] = tok; } catch {} $('pu').value = $('iv').value = ''; $('hp').checked = false; add('', 'Saved data cleared from this browser.'); };
 $('lg').onclick = async () => {
   const text = LOG.join('\n');
   try { await navigator.clipboard.writeText(text); $('lg').textContent = 'Copied'; setTimeout(() => $('lg').textContent = 'Copy log', 1500); }
@@ -770,43 +819,6 @@ $('mic').onclick = async () => {
   send({ t: 'voice' });
   if (peerV && me < peerV) call();
 };
-// ---- people: roster, remove (host only), room password ----
-const admin = (path, extra, body) => fetch(`/${path}?r=${room}&id=${me}&ht=${ht}${extra || ''}`, { method: 'POST', body });
-function renderPeople() {
-  const host = ros.host === me, row = (t, c) => Object.assign(document.createElement(c || 'small'), { textContent: t });
-  $('pp').textContent = 'People (' + ros.n + ')';
-  $('adm').hidden = !host;
-  $('rpm').textContent = ros.locked ? 'A password is set.' : 'No password.';
-  $('pl').replaceChildren(...ros.peers.map(p => {
-    const d = document.createElement('div'); d.className = 'pr';
-    d.append(row(p.id === me ? name + ' (you)' : names[p.id] || 'Guest', 'b'));
-    if (p.id === ros.host) d.append(row('host'));
-    if (p.ip) d.append(row(p.ip));
-    if (host && p.id !== me) {   // two taps instead of confirm(): no dialog to get stuck behind
-      const b = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Remove' });
-      b.onclick = () => { if (b.textContent === 'Remove') { b.textContent = 'Sure?'; setTimeout(() => b.textContent = 'Remove', 3000); } else admin('kick', '&to=' + p.id); };
-      d.append(b);
-    }
-    return d;
-  }));
-}
-const showJoin = why => { add('', why); $('join').hidden = false; $('go').disabled = false; document.querySelector('.tk-main p').textContent = why; };
-const refused = async () => {
-  let j = {}; try { j = await (await fetch(`/info?r=${room}&ht=${ht}&pw=${encodeURIComponent(PW)}`)).json(); } catch {}
-  showJoin(j.banned ? 'The host removed you from this room.' : j.locked && !j.ok ? (PW ? 'Wrong password. Try again.' : 'This room needs a password.') : 'Could not join. This room may already have two people.');
-};
-function leave(why) {
-  es.close(); pc && pc.close(); pc = null; mic && mic.getTracks().forEach(t => t.stop()); mic = null; $('mic').textContent = 'Join voice';
-  try { v.pause(); y && y.pauseVideo(); } catch {}
-  try { sessionStorage.removeItem('joined:' + room); } catch {}
-  ros = { n: 0, host: null, locked: false, peers: [] }; renderPeople(); showJoin(why);
-}
-$('pp').onclick = () => $('ppd').showModal();
-$('ppx').onclick = () => $('ppd').close();
-$('ppd').onclick = e => { if (e.target === $('ppd')) $('ppd').close(); };
-$('rps').onclick = async () => { const s = $('rp').value; if (s) { await admin('lock', '', JSON.stringify({ pw: await proofOf(s) })); $('rp').value = ''; } };
-$('rpr').onclick = () => admin('lock', '', JSON.stringify({ pw: '' }));
-if (!badKey) fetch(`/info?r=${room}&ht=${ht}`).then(r => r.json()).then(j => { $('pw').placeholder = !j.n ? 'Set a room password (optional)' : j.locked && !j.ok ? 'Room password (required)' : 'Room password (not needed)'; }).catch(() => {});
 // reload in the same tab: skip the join screen (sound and video fall back to tap buttons if the browser insists)
 try { if (!badKey && name && sessionStorage['joined:' + room]) $('go').click(); } catch {}
 </script>
